@@ -3,26 +3,36 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
-import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
-import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js'
 import { DEUTERANOPIA_SHADER } from './color-vision'
 import type { Quality } from './save'
 
 type Preset = {
   pixelRatio: number
   shadows: boolean
+  /** The room is static, so the sun shadow map is rendered once and reused: a large map costs no per-frame time. */
   shadowMap: number
   bloom: boolean
   gtao: boolean
-  antialias: boolean
+  /** Hardware MSAA samples on the HDR scene target (0 = none). Cheaper and sharper than SMAA. */
+  msaa: number
 }
 
 export const QUALITY_PRESETS: Record<Quality, Preset> = {
-  low: { pixelRatio: 1.0, shadows: false, shadowMap: 512, bloom: false, gtao: false, antialias: false },
-  medium: { pixelRatio: 1.0, shadows: true, shadowMap: 1024, bloom: true, gtao: false, antialias: false },
-  high: { pixelRatio: 1.15, shadows: true, shadowMap: 1024, bloom: true, gtao: true, antialias: true },
-  ultra: { pixelRatio: 1.35, shadows: true, shadowMap: 2048, bloom: true, gtao: true, antialias: true },
+  low: { pixelRatio: 1.0, shadows: true, shadowMap: 1024, bloom: false, gtao: false, msaa: 0 },
+  medium: { pixelRatio: 1.0, shadows: true, shadowMap: 2048, bloom: false, gtao: false, msaa: 4 },
+  high: { pixelRatio: 1.25, shadows: true, shadowMap: 2048, bloom: true, gtao: true, msaa: 4 },
+  ultra: { pixelRatio: 1.5, shadows: true, shadowMap: 4096, bloom: true, gtao: true, msaa: 4 },
+}
+
+/**
+ * EffectComposer resizes every pass to full resolution; AO and bloom are low-frequency effects,
+ * so keep them at half resolution (a quarter of the pixels) whenever the composer resizes.
+ */
+function halveResolution(pass: { setSize(width: number, height: number): void }): void {
+  const setSize = pass.setSize.bind(pass)
+  pass.setSize = (width: number, height: number) =>
+    setSize(Math.max(1, Math.floor(width * 0.5)), Math.max(1, Math.floor(height * 0.5)))
 }
 
 /** Pick a starting quality from device hints; defaults to medium on standard laptops for rock-solid 60 fps. */
@@ -37,14 +47,16 @@ export function suggestQuality(): Quality {
 
 /**
  * Owns the WebGL renderer, the post-processing chain and resize handling.
- * Unifies tone mapping, bloom, lens vignette, film grain, and Machado deuteranopia
- * simulation into an optimized single-pass post-processing pipeline.
+ *
+ * Pipeline (Medium+): RenderPass into a multisampled half-float HDR target -> optional GTAO ->
+ * optional bloom -> ONE final pass doing linear colour-vision simulation, ACES tone mapping,
+ * sRGB encoding and vignette. Low renders straight to the canvas.
  */
 export class Renderer {
   readonly gl: THREE.WebGLRenderer
   private composer?: EffectComposer
   private bloom?: UnrealBloomPass
-  private smaaPass?: SMAAPass
+  private gtao?: GTAOPass
   private readonly visionPass: ShaderPass
   private visionStrength_ = 0
   private visionTarget = 0
@@ -56,18 +68,28 @@ export class Renderer {
   private lowFpsCounter = 0
   private currentQuality: Quality
   private onAutoReduce?: (newQuality: Quality) => void
+  private readonly size = new THREE.Vector2()
 
   constructor(readonly canvas: HTMLCanvasElement, quality: Quality) {
     this.currentQuality = quality
     this.preset = QUALITY_PRESETS[quality]
-    // Hardware antialias is disabled on canvas since post-processing composer manages output
-    this.gl = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' })
+    // Canvas MSAA is off: Medium+ antialias inside the HDR target, Low prioritises raw speed.
+    this.gl = new THREE.WebGLRenderer({
+      canvas,
+      antialias: false,
+      stencil: false,
+      powerPreference: 'high-performance',
+    })
     this.gl.outputColorSpace = THREE.SRGBColorSpace
     this.gl.toneMapping = THREE.ACESFilmicToneMapping
     this.gl.toneMappingExposure = 0.8
     this.gl.shadowMap.type = THREE.PCFShadowMap
+    // Everything that casts a shadow is static: redraw the shadow map only when invalidated.
+    this.gl.shadowMap.autoUpdate = false
+    this.gl.shadowMap.needsUpdate = true
 
     this.visionPass = new ShaderPass(DEUTERANOPIA_SHADER)
+    this.visionPass.uniforms.uExposure.value = this.gl.toneMappingExposure
     this.applyQuality(quality)
     window.addEventListener('resize', () => this.resize())
   }
@@ -82,6 +104,11 @@ export class Renderer {
 
   get visionPassCount(): number {
     return 1
+  }
+
+  /** Re-render shadow maps on the next frame (after static geometry or shadow settings change). */
+  invalidateShadows(): void {
+    this.gl.shadowMap.needsUpdate = true
   }
 
   setAutoReduceCallback(cb: (newQuality: Quality) => void): void {
@@ -105,67 +132,79 @@ export class Renderer {
     this.currentQuality = quality
     this.preset = QUALITY_PRESETS[quality]
     this.gl.shadowMap.enabled = this.preset.shadows
-    this.gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.preset.pixelRatio, 1.75))
+    this.gl.shadowMap.needsUpdate = true
+    this.gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.preset.pixelRatio))
+    this.disposeComposer()
+    this.lowFpsCounter = 0
+    this.resize()
+  }
+
+  private disposeComposer(): void {
     this.bloom?.dispose()
-    this.smaaPass?.dispose()
-    this.composer?.dispose()
+    this.gtao?.dispose()
+    if (this.composer) {
+      this.composer.renderTarget1.dispose()
+      this.composer.renderTarget2.dispose()
+      this.composer.dispose()
+    }
     this.composer = undefined
     this.bloom = undefined
-    this.smaaPass = undefined
-    this.resize()
+    this.gtao = undefined
   }
 
   private ensureComposer(scene: THREE.Scene, camera: THREE.PerspectiveCamera): EffectComposer {
     if (this.composer && this.scene === scene && this.camera === camera) return this.composer
+    this.disposeComposer()
     this.scene = scene
     this.camera = camera
-    const size = this.gl.getSize(new THREE.Vector2())
+    const size = this.gl.getDrawingBufferSize(this.size)
+    const w = this.canvas.clientWidth || window.innerWidth
+    const h = this.canvas.clientHeight || window.innerHeight
+    // Half-float keeps real HDR highlights for tone mapping/bloom (8-bit targets clipped them at 1.0).
     const target = new THREE.WebGLRenderTarget(size.x, size.y, {
+      type: THREE.HalfFloatType,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
+      depthBuffer: true,
+      stencilBuffer: false,
+      samples: this.preset.msaa,
     })
     this.composer = new EffectComposer(this.gl, target)
 
-    // 1. Base 3D Scene Render Pass
+    // 1. Scene
     this.composer.addPass(new RenderPass(scene, camera))
 
-    // 2. High-Performance Half-Resolution Ground Truth Ambient Occlusion (High / Ultra only)
+    // 2. Half-resolution ground-truth ambient occlusion (High / Ultra)
     if (this.preset.gtao) {
-      const gtaoW = Math.max(256, Math.floor(size.x * 0.45))
-      const gtaoH = Math.max(180, Math.floor(size.y * 0.45))
-      const gtao = new GTAOPass(scene, camera, gtaoW, gtaoH)
+      const gtao = new GTAOPass(scene, camera, Math.max(256, Math.floor(w * 0.5)), Math.max(180, Math.floor(h * 0.5)))
       gtao.output = GTAOPass.OUTPUT.Default
-      gtao.blendIntensity = 1.25
-      gtao.pdSamples = this.currentQuality === 'ultra' ? 10 : 8
+      gtao.blendIntensity = 1.1
+      gtao.pdSamples = this.currentQuality === 'ultra' ? 10 : 6
       gtao.pdRings = 2
       gtao.updateGtaoMaterial({
         radius: 0.5,
         distanceFallOff: 1.0,
-        scale: 1.15,
+        scale: 1.1,
+        samples: this.currentQuality === 'ultra' ? 16 : 12,
       })
+      halveResolution(gtao)
+      this.gtao = gtao
       this.composer.addPass(gtao)
     }
 
-    // 3. Gentle Optical Bloom (Threshold 0.97: limited strictly to sun and window highlights)
+    // 3. Gentle optical bloom limited to genuine HDR highlights (sun on glass/brass, cove LEDs)
     if (this.preset.bloom) {
-      const bloomSize = new THREE.Vector2(Math.floor(size.x * 0.4), Math.floor(size.y * 0.4))
-      this.bloom = new UnrealBloomPass(bloomSize, 0.12, 0.2, 0.97)
+      const bloomSize = new THREE.Vector2(Math.floor(w * 0.5), Math.floor(h * 0.5))
+      this.bloom = new UnrealBloomPass(bloomSize, 0.14, 0.35, 1.05)
+      halveResolution(this.bloom)
       this.composer.addPass(this.bloom)
     }
 
-    // 4. ACES Filmic Tone Mapping and sRGB output encoding
-    this.composer.addPass(new OutputPass())
-
-    // 5. Subpixel Morphological Antialiasing (SMAA) (High / Ultra only)
-    if (this.preset.antialias) {
-      this.smaaPass = new SMAAPass()
-      this.composer.addPass(this.smaaPass)
-    }
-
-    // 6. FINAL COMBINED PASS: Vignette + Microscopic Film Grain + Machado Deuteranopia Matrix
+    // 4. Single final pass: linear colour-vision + ACES + sRGB + vignette
     this.composer.addPass(this.visionPass)
 
-    this.composer.setSize(size.x, size.y)
+    this.composer.setPixelRatio(this.gl.getPixelRatio())
+    this.composer.setSize(w, h)
     return this.composer
   }
 
@@ -173,8 +212,10 @@ export class Renderer {
     const w = this.canvas.clientWidth || window.innerWidth
     const h = this.canvas.clientHeight || window.innerHeight
     this.gl.setSize(w, h, false)
-    this.composer?.setSize(w, h)
-    this.smaaPass?.setSize(w, h)
+    if (this.composer) {
+      this.composer.setPixelRatio(this.gl.getPixelRatio())
+      this.composer.setSize(w, h)
+    }
     if (this.camera) {
       this.camera.aspect = w / h
       this.camera.updateProjectionMatrix()
@@ -189,34 +230,33 @@ export class Renderer {
       camera.updateProjectionMatrix()
     }
 
-    // Adaptive Performance Monitor (Target: stable 60 FPS, auto-reduce quality gracefully under sustained load)
+    // Adaptive performance monitor: step quality down gracefully under sustained load.
     this.frameCount++
     const now = performance.now()
     if (now - this.lastFpsCheck >= 1000) {
       const fps = (this.frameCount * 1000) / (now - this.lastFpsCheck)
       this.frameCount = 0
       this.lastFpsCheck = now
-
-      if (fps < 45) {
+      // Ignore stalls from hidden tabs / long pauses so they never trigger a downgrade.
+      if (fps > 5 && fps < 48) {
         this.lowFpsCounter++
-        if (this.lowFpsCounter >= 2) {
+        if (this.lowFpsCounter >= 3) {
           this.lowFpsCounter = 0
           if (this.currentQuality === 'ultra') this.onAutoReduce?.('high')
           else if (this.currentQuality === 'high') this.onAutoReduce?.('medium')
-          else if (this.currentQuality === 'medium' && fps < 35) this.onAutoReduce?.('low')
+          else if (this.currentQuality === 'medium' && fps < 38) this.onAutoReduce?.('low')
         }
       } else {
         this.lowFpsCounter = Math.max(0, this.lowFpsCounter - 1)
       }
     }
 
-    // Fast-path direct render on Low preset when standard trichromat vision is active
-    if (!this.preset.bloom && !this.preset.gtao && !this.preset.antialias && this.visionStrength_ < 0.001) {
+    // Low preset with normal vision: draw straight to the canvas (renderer applies ACES + sRGB).
+    if (!this.preset.bloom && !this.preset.gtao && this.preset.msaa === 0 && this.visionStrength_ < 0.001) {
       this.gl.render(scene, camera)
       return
     }
 
-    this.visionPass.uniforms.uTime.value = performance.now() * 0.001
     this.ensureComposer(scene, camera).render()
   }
 }

@@ -32,9 +32,10 @@ export class StudioWorld {
   private floorRingTargetPos = new THREE.Vector3(0, 0.02, 3.05)
   private mixingCanvasMat?: THREE.MeshStandardMaterial
   private keyLight?: THREE.DirectionalLight
-  private readonly dust: THREE.Points
-  private readonly dustPosition: THREE.BufferAttribute
-  private readonly environment: THREE.Texture
+  private environment: THREE.Texture
+  private readonly renderer: Renderer
+  /** Shared low-cost picture/window glass (standard BRDF; no clearcoat second lobe). */
+  private glassMat?: THREE.MeshStandardMaterial
 
   // Physically based materials
   private mats!: {
@@ -50,7 +51,7 @@ export class StudioWorld {
     darkWood: THREE.MeshStandardMaterial
     canvas: THREE.MeshStandardMaterial
     clearGlass: THREE.MeshStandardMaterial
-    windowGlass: THREE.MeshPhysicalMaterial
+    windowGlass: THREE.MeshStandardMaterial
     blackSteel: THREE.MeshStandardMaterial
     leaf: THREE.MeshStandardMaterial
     pottery: THREE.MeshStandardMaterial
@@ -59,6 +60,7 @@ export class StudioWorld {
   }
 
   constructor(readonly physics: Physics, renderer: Renderer) {
+    this.renderer = renderer
     // Soft atmospheric daylight sky background
     this.scene.background = new THREE.Color(0xbddaf5)
 
@@ -69,6 +71,7 @@ export class StudioWorld {
     this.scene.environment = this.environment
     this.scene.environmentIntensity = 0.52
     pmrem.dispose()
+    room.dispose()
 
     // 2. Real CC0 Poly Haven sunny sky HDRI photograph with clouds, distant treeline, and real lighting
     if (typeof window !== 'undefined') {
@@ -80,8 +83,16 @@ export class StudioWorld {
               hdrTexture.mapping = THREE.EquirectangularReflectionMapping
               this.scene.background = hdrTexture
               this.scene.backgroundBlurriness = 0.035
-              this.scene.environment = hdrTexture
-              this.scene.environmentIntensity = 0.72
+              // Prefilter once here (same 256px cube size as the RoomEnvironment) so swapping the
+              // environment does not force every material to recompile mid-game.
+              const hdrPmrem = new THREE.PMREMGenerator(renderer.gl)
+              const envMap = hdrPmrem.fromEquirectangular(hdrTexture).texture
+              hdrPmrem.dispose()
+              const previous = this.environment
+              this.environment = envMap
+              this.scene.environment = envMap
+              this.scene.environmentIntensity = 0.78
+              previous.dispose()
             },
           )
         })
@@ -94,9 +105,6 @@ export class StudioWorld {
     this.buildFurniture()
     this.buildStudioProps()
     this.loadGltfAssets()
-
-    this.dust = this.createDaylightMotes()
-    this.dustPosition = this.dust.geometry.getAttribute('position') as THREE.BufferAttribute
 
     // 3D Objective Waypoint Beacon (Architectural gold gyro diamond)
     this.objectiveBeacon = new THREE.Group()
@@ -158,6 +166,8 @@ export class StudioWorld {
         child.userData.interaction = target
       })
     }
+
+    this.finalizeStatic()
   }
 
   private initMaterials(): void {
@@ -219,16 +229,16 @@ export class StudioWorld {
         transparent: true,
         opacity: 0.32,
       }),
-      windowGlass: new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        roughness: 0.04,
-        metalness: 0.02,
+      // Standard BRDF at near-zero roughness already gives crisp HDRI reflections; the former
+      // clearcoat layer doubled the specular cost on 6 large panes for no visible gain.
+      windowGlass: new THREE.MeshStandardMaterial({
+        color: 0xf4f9ff,
+        roughness: 0.03,
+        metalness: 0.0,
         transparent: true,
-        opacity: 0.18,
-        reflectivity: 0.85,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-        envMapIntensity: 0.85,
+        opacity: 0.16,
+        depthWrite: false,
+        envMapIntensity: 1.0,
       }),
       blackSteel: new THREE.MeshStandardMaterial({
         color: 0x2b3038,
@@ -290,6 +300,7 @@ export class StudioWorld {
   }
 
   update(time: number, delta: number): void {
+    if (this.pendingModels.length || this.shadowsDirty) this.drainStreamedModels()
     if (this.objectiveBeacon.visible) {
       this.objectiveBeacon.rotation.y += delta * 1.5
       this.objectiveBeacon.position.x = this.beaconTargetPos.x
@@ -303,13 +314,6 @@ export class StudioWorld {
       const pulse = 1 + Math.sin(time * 2.5) * 0.045
       this.floorWaypointRing.scale.set(pulse, 1, pulse)
     }
-
-    const positions = this.dustPosition.array as Float32Array
-    for (let i = 0; i < positions.length; i += 3) {
-      positions[i + 1] += Math.sin(time * 0.45 + i) * delta * 0.015
-      if (positions[i + 1] > 5.1) positions[i + 1] = 0.8
-    }
-    this.dustPosition.needsUpdate = true
   }
 
   dispose(): void {
@@ -321,55 +325,52 @@ export class StudioWorld {
     this.keyLight.shadow.map?.dispose()
     this.keyLight.shadow.map = null
     this.keyLight.shadow.mapSize.set(size, size)
+    this.renderer.invalidateShadows()
   }
 
+  /**
+   * Light budget: 9 lights total (was 20). Every lit pixel loops over every light in a forward
+   * renderer, so this is the single biggest GPU saving. The removed fills are covered by the
+   * HDRI image-based lighting; the sun shadow is static and rendered once.
+   */
   private addDaylightLighting(): void {
     // 1. Cool sky fill from above paired with warm wood floor bounce from below
-    const skyFill = new THREE.HemisphereLight(0x7ea8db, 0x5a4635, 0.45)
+    const skyFill = new THREE.HemisphereLight(0x9cbbe0, 0x6b5640, 0.55)
     this.scene.add(skyFill)
 
-    // 2. Strong warm directional sunlight matched to the sunny exterior sky
-    const sun = new THREE.DirectionalLight(0xfff5e0, 2.3)
+    // 2. Warm directional sunlight through the West glazing (the only shadow caster)
+    const sun = new THREE.DirectionalLight(0xfff1da, 2.6)
     this.keyLight = sun
     sun.position.set(-8.8, 9.5, -3.0)
     sun.castShadow = true
-    sun.shadow.mapSize.set(1024, 1024)
-    sun.shadow.camera.left = -11
-    sun.shadow.camera.right = 11
-    sun.shadow.camera.top = 9
-    sun.shadow.camera.bottom = -9
-    sun.shadow.bias = -0.0001
-    sun.shadow.normalBias = 0.024
+    sun.shadow.mapSize.set(2048, 2048)
+    sun.shadow.camera.left = -13
+    sun.shadow.camera.right = 13
+    sun.shadow.camera.top = 11
+    sun.shadow.camera.bottom = -11
+    sun.shadow.camera.near = 1
+    sun.shadow.camera.far = 32
+    sun.shadow.bias = -0.0002
+    sun.shadow.normalBias = 0.03
+    sun.shadow.radius = 2.5
     this.scene.add(sun)
 
-    // 3. Warm daylight bounce light spilling from the West windows onto the floor and walls
-    const windowBounce = new THREE.PointLight(0xffdfba, 1.15, 18, 1.6)
-    windowBounce.position.set(-7.5, 2.2, 0)
+    // 3. One soft window fill (replaces separate spill + rim directionals)
+    const windowFill = new THREE.DirectionalLight(0xffe7c8, 1.35)
+    windowFill.position.set(-9.0, 2.6, -0.3)
+    windowFill.target.position.set(0, 1.4, 0.4)
+    this.scene.add(windowFill)
+    this.scene.add(windowFill.target)
+
+    // 4. One warm bounce near the West windows (replaces two point lights)
+    const windowBounce = new THREE.PointLight(0xffe2c0, 1.6, 18, 1.6)
+    windowBounce.position.set(-7.5, 2.3, 1.6)
     this.scene.add(windowBounce)
 
-    const windowSpill = new THREE.DirectionalLight(0xffe4c2, 0.65)
-    windowSpill.position.set(-9.0, 1.8, 0)
-    windowSpill.target.position.set(0, 1.6, 0)
-    this.scene.add(windowSpill)
-    this.scene.add(windowSpill.target)
-
-    // 4. Bright rim light glancing off objects, pillars, and easels near the window wall
-    const rimLight = new THREE.DirectionalLight(0xfffaee, 1.1)
-    rimLight.position.set(-9.2, 3.2, -0.6)
-    rimLight.target.position.set(-2.0, 1.2, 0.6)
-    this.scene.add(rimLight)
-    this.scene.add(rimLight.target)
-
-    // 5. Accent fill light illuminating the left foreground window frame so its edges and sheen are clearly readable
-    const leftFrameLight = new THREE.PointLight(0xffeedb, 0.95, 8, 1.8)
-    leftFrameLight.position.set(-7.8, 2.4, 4.2)
-    this.scene.add(leftFrameLight)
-
-    // 6. Recessed architectural spotlights over stations (soft warm gallery lighting with contact shadows)
-    this.addTrackSpot(0, 5.4, 3.05, 0, 0.95, 2.95, false, 1.8, 0.55) // Over mixing bench
-    this.addTrackSpot(-3.25, 5.4, 0.55, -3.25, 1.35, 0.55, false, 2.4, 0.7) // Over value easel
-    this.addTrackSpot(6.85, 5.4, -0.25, 6.85, 1.8, -0.25, false, 2.4, 0.7) // Over shelf
-    this.addTrackSpot(0, 5.4, -6.5, 0, 1.9, -7.15, false, 2.4, 0.7) // Over vault door
+    // 5. Recessed architectural spotlights over the installations
+    this.addTrackSpot(0, 5.4, 3.05, 0, 0.95, 2.95, false, 2.0, 0.55) // Mixing bench
+    this.addTrackSpot(-3.25, 5.4, 0.9, -3.25, 1.9, 0.6, false, 3.2, 0.65) // Value easel (also lights canvas)
+    this.addTrackSpot(0, 5.4, -6.5, 0, 1.9, -7.15, false, 2.6, 0.7) // Vault door
   }
 
   private addTrackSpot(
@@ -665,7 +666,7 @@ export class StudioWorld {
     const jar = new THREE.Group()
     jar.position.set(1.4, 0.98, z + 0.15)
     this.scene.add(jar)
-    this.mesh(jar, new THREE.CylinderGeometry(0.12, 0.14, 0.32, 16), this.mats.brass, [0, 0.16, 0])
+    // (vessel: photoscanned brass vase, see loadGltfAssets)
     for (let i = 0; i < 7; i++) {
       const b = this.mesh(jar, new THREE.CylinderGeometry(0.008, 0.016, 0.68, 6), this.mats.wood, [-0.06 + i * 0.02, 0.48, (i % 2) * 0.025])
       b.rotation.z = (i - 3) * 0.08
@@ -839,18 +840,7 @@ export class StudioWorld {
     this.mesh(object, new THREE.BoxGeometry(1.16, 1.50, 0.02), studyMat, [0, 2.25, 0.115])
 
     // Picture glass reflection layer
-    const easelGlass = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.16, 1.50),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.14,
-        roughness: 0.04,
-        reflectivity: 0.85,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-      }),
-    )
+    const easelGlass = new THREE.Mesh(new THREE.PlaneGeometry(1.16, 1.50), this.getPictureGlass())
     easelGlass.position.set(0, 2.25, 0.126)
     object.add(easelGlass)
 
@@ -860,23 +850,9 @@ export class StudioWorld {
     easelSconce.position.set(0, 3.12, 0.22)
     object.add(easelSconce)
 
-    const easelLight = new THREE.SpotLight(0xffeed6, 1.8, 4.0, Math.PI / 4, 0.75, 2.0)
-    easelLight.position.set(-3.25, 3.12, 0.77)
-    const easelTarget = new THREE.Object3D()
-    easelTarget.position.set(-3.25, 2.25, 0.65)
-    this.scene.add(easelTarget)
-    easelLight.target = easelTarget
-    this.scene.add(easelLight)
 
-    // Ergonomic studio stool
-    const stool = new THREE.Group()
-    stool.position.set(-3.25, 0, 1.95)
-    this.scene.add(stool)
-    this.mesh(stool, new THREE.CylinderGeometry(0.44, 0.46, 0.14, 24), this.mats.wood, [0, 0.52, 0])
-    for (const dx of [-0.26, 0.26]) {
-      this.box('Stool leg', v3(0.08, 0.5, 0.08), v3(-3.25 + dx, 0.25, 1.95), this.mats.darkWood, true)
-    }
-    this.physics.addStaticCylinder(v3(-3.25, 0.52, 1.95), 0.44, 0.14)
+    // Studio stool: scanned GLTF model; collider only here
+    this.physics.addStaticCylinder(v3(-3.25, 0.3, 1.95), 0.44, 0.6)
   }
 
   /** Installation 03: Curator Harmony Wall Paintings on South Wall */
@@ -946,12 +922,6 @@ export class StudioWorld {
     wheelStand.position.set(0, 0.04, 0)
     lectern.add(wheelStand)
 
-    // Dedicated Task Downlight onto the Lectern
-    const taskLight = new THREE.SpotLight(0xffeedd, 9, 5, Math.PI / 4, 0.5)
-    taskLight.position.set(0, 3.8, 6.1)
-    taskLight.target = podium
-    this.scene.add(taskLight)
-    this.scene.add(taskLight.target)
 
     // Solid Rapier physics collider for the podium so player cannot walk through it
     this.physics.addStaticBox(v3(0, 0.47, 6.35), v3(1.4, 0.94, 0.75))
@@ -1002,27 +972,20 @@ export class StudioWorld {
     for (let i = 0; i < 4; i++) {
       const cfg = harmoniesConfig[i]
       this.addGalleryPainting(object, xOffsets[i], 2.65, -0.04, cfg.type, cfg.title, cfg.harmony, target)
+    }
 
-      // Individual warm painting spotlight
-      const spot = new THREE.SpotLight(0xffeedd, 14, 7, Math.PI / 5, 0.45)
-      spot.position.set(xOffsets[i], 5.1, 5.2)
-      this.scene.add(spot)
-      const spotTarget = new THREE.Object3D()
-      spotTarget.position.set(xOffsets[i], 2.65, 7.2)
-      this.scene.add(spotTarget)
-      spot.target = spotTarget
+    // Two wide warm wall-washers each cover a pair of paintings and the curator lectern
+    // (replaces 4 painting spots + 4 picture lights + 1 task light).
+    for (const wx of [-3.4, 3.4]) {
+      const wash = new THREE.SpotLight(0xffeedd, 26, 9, Math.PI / 3.6, 0.55, 2.0)
+      wash.position.set(wx, 5.1, 4.6)
+      wash.target.position.set(wx, 2.4, 7.2)
+      this.scene.add(wash)
+      this.scene.add(wash.target)
     }
 
     // ─── 5. Architectural Museum Viewing Bench (Gallery East Alcove) ──────
-    const bench = new THREE.Group()
-    bench.position.set(3.4, 0, 4.8)
-    this.scene.add(bench)
-    this.mesh(bench, new THREE.BoxGeometry(2.4, 0.08, 0.7), this.mats.darkWood, [0, 0.46, 0])
-    for (const bx of [-1.0, 1.0]) {
-      for (const bz of [-0.25, 0.25]) {
-        this.mesh(bench, new THREE.CylinderGeometry(0.035, 0.035, 0.44, 16), this.mats.brass, [bx, 0.22, bz])
-      }
-    }
+    // (visual: scanned painted wooden bench GLTF)
     this.physics.addStaticBox(v3(3.4, 0.25, 4.8), v3(2.4, 0.5, 0.7))
 
     // ─── 6. Suspended Architectural Lighting Track ────────────────────────
@@ -1073,20 +1036,7 @@ export class StudioWorld {
     this.mesh(p, new THREE.BoxGeometry(w - 0.22, h - 0.26, 0.015), artMat, [0, 0, 0.015])
 
     // 4b. Low-Iron Museum Picture Glass Overlay (Thin realistic specular reflection of room & lights)
-    const pictureGlass = new THREE.Mesh(
-      new THREE.PlaneGeometry(w - 0.22, h - 0.26),
-      new THREE.MeshPhysicalMaterial({
-        color: 0xffffff,
-        transparent: true,
-        opacity: 0.16,
-        roughness: 0.04,
-        metalness: 0.02,
-        reflectivity: 0.85,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.04,
-        envMapIntensity: 0.85,
-      }),
-    )
+    const pictureGlass = new THREE.Mesh(new THREE.PlaneGeometry(w - 0.22, h - 0.26), this.getPictureGlass())
     pictureGlass.position.set(0, 0, 0.025)
     p.add(pictureGlass)
 
@@ -1115,14 +1065,6 @@ export class StudioWorld {
     sconceHead.position.set(0, h / 2 + 0.25, 0.26)
     p.add(sconceHead)
 
-    // Dedicated soft picture light over each painting
-    const picLight = new THREE.SpotLight(0xffeed8, 2.2, 4.5, Math.PI / 3.5, 0.75, 2.0)
-    picLight.position.set(0, h / 2 + 0.25, 0.28)
-    const picTarget = new THREE.Object3D()
-    picTarget.position.set(0, 0, 0.02)
-    p.add(picTarget)
-    picLight.target = picTarget
-    p.add(picLight)
 
     p.traverse(child => {
       child.userData.interaction = target
@@ -1151,7 +1093,16 @@ export class StudioWorld {
 
     // Heavy luxury vault frame in brushed dark bronze and travertine
     this.mesh(object, new THREE.BoxGeometry(2.7, 3.7, 0.3), this.mats.blackSteel, [0, 1.88, 0])
-    this.mesh(object, new THREE.BoxGeometry(2.4, 3.4, 0.1), this.mats.travertine, [0, 1.88, 0.16])
+
+    // Hinged door leaf (pivot on the left jamb) — game.ts swings the object named 'vault-door'
+    const leaf = new THREE.Group()
+    leaf.name = 'vault-door'
+    leaf.position.set(-1.2, 0, 0)
+    object.add(leaf)
+    const onLeaf = (geometry: THREE.BufferGeometry, material: THREE.Material, pos: [number, number, number]) =>
+      this.mesh(leaf, geometry, material, [pos[0] + 1.2, pos[1], pos[2]])
+
+    onLeaf(new THREE.BoxGeometry(2.4, 3.4, 0.1), this.mats.travertine, [0, 1.88, 0.16])
 
     // Solid champagne bronze door borders
     for (const x of [-1.3, 1.3]) {
@@ -1162,10 +1113,10 @@ export class StudioWorld {
     }
 
     // Vault central rotary wheel mechanism
-    this.mesh(object, new THREE.CircleGeometry(0.82, 48), this.mats.blackSteel, [0, 1.92, 0.24])
-    const ring = this.mesh(object, new THREE.TorusGeometry(0.74, 0.08, 16, 52), this.mats.brass, [0, 1.92, 0.28])
+    onLeaf(new THREE.CircleGeometry(0.82, 48), this.mats.blackSteel, [0, 1.92, 0.24])
+    const ring = onLeaf(new THREE.TorusGeometry(0.74, 0.08, 16, 52), this.mats.brass, [0, 1.92, 0.28])
     ring.rotation.z = Math.PI / 8
-    this.mesh(object, new THREE.CircleGeometry(0.48, 32), this.mats.champagneBronze, [0, 1.92, 0.3])
+    onLeaf(new THREE.CircleGeometry(0.48, 32), this.mats.champagneBronze, [0, 1.92, 0.3])
 
     // Keypad pedestal mounted beside the vault door
     const keypadMount = new THREE.Group()
@@ -1178,7 +1129,7 @@ export class StudioWorld {
     // 8 Locking bolt cylinders
     for (let i = 0; i < 8; i++) {
       const a = (i * Math.PI) / 4
-      const pin = this.mesh(object, new THREE.SphereGeometry(0.055, 12, 10), this.mats.brass, [
+      const pin = onLeaf(new THREE.SphereGeometry(0.055, 12, 10), this.mats.brass, [
         Math.cos(a) * 0.92,
         1.92 + Math.sin(a) * 0.92,
         0.31,
@@ -1206,76 +1157,23 @@ export class StudioWorld {
       opacity: 0.38,
       depthWrite: false,
     })
-    for (const y of [0.38, 0.66, 0.94, 1.26, 1.64]) {
+    // Board tops measured on the scanned wooden_bookshelf_worn model
+    for (const y of [0.108, 0.392, 0.672, 0.96, 1.277, 1.663]) {
       const aoPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.48, 2.7), shelfAO)
       aoPlane.rotation.x = Math.PI / 2
-      aoPlane.position.set(x, y + 0.005, z)
+      aoPlane.position.set(x, y + 0.002, z)
       this.scene.add(aoPlane)
     }
 
-    // Tier 1 (Y ≈ 0.10): Ceramic and glass pigment storage jars
-    this.addPigmentJar(this.scene, v3(x, 0.1, z - 0.9), 0x936a4c)
-    this.addPigmentJar(this.scene, v3(x, 0.1, z - 0.7), 0xba6a4e)
-    this.addPigmentJar(this.scene, v3(x, 0.1, z - 0.5), 0x669bbc)
-    this.addPigmentJar(this.scene, v3(x, 0.1, z + 0.4), 0x3d4a3e)
-    this.addPigmentJar(this.scene, v3(x, 0.1, z + 0.6), 0xd4af37)
-
-    // Tier 2 (Y ≈ 0.38): Upright reference books & monographs
-    this.addUprightBookCluster(this.scene, v3(x, 0.38, z - 0.95), 8)
-    this.addUprightBookCluster(this.scene, v3(x, 0.38, z + 0.55), 7)
+    // Tier 1 ceramic pigment pots, tier 2/4 encyclopedia sets and the tier 5 horse statue are
+    // photoscanned Poly Haven models placed in loadGltfAssets().
 
     // Tier 3 (Y ≈ 0.66): Stacked monographs & art folios
-    this.addBookStack(this.scene, v3(x, 0.66, z - 0.7), 4)
-    this.addBookStack(this.scene, v3(x, 0.66, z + 0.7), 3)
+    this.addBookStack(this.scene, v3(x, 0.697, z - 0.7), 4)
+    this.addBookStack(this.scene, v3(x, 0.697, z + 0.7), 3)
 
     // Tier 4 (Y ≈ 0.94): Artist oil paint tubes lying on shelf
-    this.addShelfPaintTubes(this.scene, v3(x, 0.94, z - 0.5))
-    this.addUprightBookCluster(this.scene, v3(x, 0.94, z + 0.45), 6)
-
-    // Tier 5 (Y ≈ 1.26): Artist drawing mannequin
-    this.addDrawingMannequin(this.scene, v3(x, 1.26, z - 0.6))
-    this.addPigmentJar(this.scene, v3(x, 1.26, z + 0.6), 0x8a7055)
-    this.addPigmentJar(this.scene, v3(x, 1.26, z + 0.78), 0x2b3d4f)
-  }
-
-  private addUprightBookCluster(parent: THREE.Object3D, basePos: THREE.Vector3, count: number): void {
-    const bookColors = [0x5c1d1d, 0x1e3a5f, 0x2d4a22, 0x3d2b1f, 0x4a3b32, 0x8c6d3b]
-    const g = new THREE.Group()
-    g.position.copy(basePos)
-    parent.add(g)
-
-    let currentZ = -(count * 0.038) / 2
-    for (let i = 0; i < count; i++) {
-      const h = 0.21 + (i % 3) * 0.025
-      const depth = 0.17 + (i % 2) * 0.02
-      const thickness = 0.032 + (i % 4) * 0.008
-      const bookMat = new THREE.MeshStandardMaterial({
-        color: bookColors[i % bookColors.length],
-        roughness: 0.65,
-        metalness: 0.02,
-      })
-      const book = this.mesh(g, new THREE.BoxGeometry(depth, h, thickness), bookMat, [0, h / 2, currentZ + thickness / 2])
-      if (i === count - 1) {
-        book.rotation.x = 0.12
-      }
-      currentZ += thickness + 0.004
-    }
-  }
-
-  private addPigmentJar(parent: THREE.Object3D, pos: THREE.Vector3, color: number): void {
-    const jar = new THREE.Group()
-    jar.position.copy(pos)
-    parent.add(jar)
-
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color,
-      roughness: 0.25,
-      metalness: 0.05,
-    })
-    this.mesh(jar, new THREE.CylinderGeometry(0.045, 0.05, 0.14, 16), bodyMat, [0, 0.07, 0])
-    this.mesh(jar, new THREE.CylinderGeometry(0.032, 0.042, 0.03, 16), bodyMat, [0, 0.155, 0])
-    const corkMat = new THREE.MeshStandardMaterial({ color: 0xba956a, roughness: 0.9 })
-    this.mesh(jar, new THREE.CylinderGeometry(0.032, 0.028, 0.032, 12), corkMat, [0, 0.178, 0])
+    this.addShelfPaintTubes(this.scene, v3(x, 0.963, z - 0.5))
   }
 
   private addShelfPaintTubes(parent: THREE.Object3D, basePos: THREE.Vector3): void {
@@ -1301,21 +1199,14 @@ export class StudioWorld {
     }
   }
 
+  /** Collider for the scanned painted wooden bench model loaded at this spot. */
   private addArchitecturalBench(x: number, z: number): void {
-    this.box('Bench plank', v3(2.6, 0.12, 0.65), v3(x, 0.48, z), this.mats.wood, true, true)
-    for (const dx of [-1.05, 1.05]) {
-      this.box('Bench support', v3(0.1, 0.42, 0.58), v3(x + dx, 0.24, z), this.mats.blackSteel, true, true)
-    }
+    this.physics.addStaticBox(v3(x, 0.27, z), v3(2.6, 0.54, 0.65))
   }
 
+  /** Collider for a scanned wooden stool model (visual loaded via GLTF). */
   private addStool(x: number, z: number): void {
-    this.mesh(this.scene, new THREE.CylinderGeometry(0.4, 0.44, 0.14, 20), this.mats.wood, [x, 0.64, z])
     this.physics.addStaticCylinder(v3(x, 0.42, z), 0.42, 0.84)
-    for (const dx of [-0.24, 0.24]) {
-      for (const dz of [-0.24, 0.24]) {
-        this.box('Stool leg', v3(0.08, 0.54, 0.08), v3(x + dx, 0.3, z + dz), this.mats.darkWood, false)
-      }
-    }
   }
 
   private addStructuralPillar(x: number, z: number): void {
@@ -1395,26 +1286,6 @@ export class StudioWorld {
     }
   }
 
-  private addDrawingMannequin(parent: THREE.Object3D, pos: THREE.Vector3): void {
-    const m = new THREE.Group()
-    m.position.copy(pos)
-    parent.add(m)
-
-    const woodMat = this.mats.wood
-    const brassMat = this.mats.brass
-
-    this.mesh(m, new THREE.CylinderGeometry(0.1, 0.1, 0.02, 16), woodMat, [0, 0.01, 0])
-    this.mesh(m, new THREE.CylinderGeometry(0.006, 0.006, 0.42, 8), brassMat, [0, 0.21, 0])
-    this.mesh(m, new THREE.SphereGeometry(0.038, 12, 10), woodMat, [0, 0.22, 0])
-    this.mesh(m, new THREE.CylinderGeometry(0.042, 0.036, 0.14, 12), woodMat, [0, 0.32, 0])
-    this.mesh(m, new THREE.SphereGeometry(0.032, 12, 10), woodMat, [0, 0.43, 0])
-
-    const leftArm = this.mesh(m, new THREE.CylinderGeometry(0.012, 0.01, 0.12, 8), woodMat, [-0.07, 0.32, 0.04])
-    leftArm.rotation.z = 0.6
-    const rightArm = this.mesh(m, new THREE.CylinderGeometry(0.012, 0.01, 0.12, 8), woodMat, [0.07, 0.34, -0.04])
-    rightArm.rotation.z = -0.8
-  }
-
   private addPlasterBust(parent: THREE.Object3D, pos: THREE.Vector3): void {
     const g = new THREE.Group()
     g.position.copy(pos)
@@ -1423,18 +1294,7 @@ export class StudioWorld {
     this.mesh(g, new THREE.BoxGeometry(0.55, 1.1, 0.55), this.mats.travertine, [0, 0.55, 0])
     this.mesh(g, new THREE.BoxGeometry(0.62, 0.08, 0.62), this.mats.brass, [0, 1.14, 0])
 
-    const plasterMat = new THREE.MeshStandardMaterial({
-      color: 0xf5f2eb,
-      roughness: 0.9,
-      metalness: 0.0,
-    })
-    const bust = new THREE.Group()
-    bust.position.set(0, 1.18, 0)
-    g.add(bust)
-
-    this.mesh(bust, new THREE.BoxGeometry(0.42, 0.24, 0.22), plasterMat, [0, 0.12, 0])
-    this.mesh(bust, new THREE.CylinderGeometry(0.08, 0.09, 0.16, 16), plasterMat, [0, 0.28, 0])
-    this.mesh(bust, new THREE.SphereGeometry(0.14, 20, 16), plasterMat, [0, 0.45, 0])
+    // The sculpture itself is the photoscanned marble bust GLTF placed on this plinth.
 
     this.physics.addStaticBox(v3(pos.x, 0.55, pos.z), v3(0.55, 1.1, 0.55))
   }
@@ -2174,31 +2034,6 @@ export class StudioWorld {
     return texture
   }
 
-  private createDaylightMotes(): THREE.Points {
-    const points = new Float32Array(140 * 3)
-    let seed = 91
-    const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 }
-    for (let i = 0; i < points.length; i += 3) {
-      points[i] = (rand() - 0.5) * 16.0
-      points[i + 1] = 0.8 + rand() * 4.2
-      points[i + 2] = (rand() - 0.5) * 13.0
-    }
-    const geometry = new THREE.BufferGeometry()
-    geometry.setAttribute('position', new THREE.BufferAttribute(points, 3))
-    const material = new THREE.PointsMaterial({
-      color: 0xffffff,
-      size: 0.02,
-      transparent: true,
-      opacity: 0.45,
-      depthWrite: false,
-      sizeAttenuation: true,
-    })
-    const motes = new THREE.Points(geometry, material)
-    motes.name = 'Daylight motes'
-    this.scene.add(motes)
-    return motes
-  }
-
   private floorMaterial(): THREE.MeshStandardMaterial {
     const loader = new THREE.TextureLoader()
     const diff = loader.load('/textures/oak_wood_planks/oak_wood_planks_diff_1k.jpg')
@@ -2299,6 +2134,20 @@ export class StudioWorld {
     this.scene.add(mesh)
   }
 
+  /** One shared low-iron picture glass material for all framed works (single program, no clearcoat). */
+  private getPictureGlass(): THREE.MeshStandardMaterial {
+    this.glassMat ??= new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.04,
+      metalness: 0.0,
+      transparent: true,
+      opacity: 0.12,
+      depthWrite: false,
+      envMapIntensity: 0.9,
+    })
+    return this.glassMat
+  }
+
   private contactShadowMat?: THREE.MeshBasicMaterial
 
   private getContactShadowMaterial(): THREE.MeshBasicMaterial {
@@ -2353,11 +2202,135 @@ export class StudioWorld {
     return mesh
   }
 
+  /** Objects that animate every frame keep automatic matrix updates; everything else is frozen. */
+  private static readonly DYNAMIC = new Set(['vault-door'])
+  private readonly compileCamera = new THREE.PerspectiveCamera()
+
+  /** Static geometry never moves: skip recomposing ~600 local matrices every frame. */
+  private freezeStatic(root: THREE.Object3D): void {
+    root.updateMatrixWorld(true)
+    root.traverse(object => {
+      if (object === this.objectiveBeacon || object === this.floorWaypointRing) return
+      let dynamic = false
+      for (let o: THREE.Object3D | null = object; o; o = o.parent) {
+        if (StudioWorld.DYNAMIC.has(o.name) || o === this.objectiveBeacon || o === this.floorWaypointRing) dynamic = true
+      }
+      if (!dynamic) object.matrixAutoUpdate = false
+    })
+  }
+
+  /**
+   * Streamed GLTF props: compile their shaders in parallel (KHR_parallel_shader_compile) BEFORE they
+   * enter the scene, so models popping in never cause a mid-game frame hitch; then refresh the
+   * static shadow map once.
+   */
+  private addStreamedModel(model: THREE.Object3D): void {
+    const anisotropy = Math.min(8, this.renderer.gl.capabilities.getMaxAnisotropy())
+    model.traverse(child => {
+      const mesh = child as THREE.Mesh
+      if (!mesh.isMesh) return
+      for (const m of (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as THREE.MeshStandardMaterial[]) {
+        for (const tex of [m.map, m.normalMap, m.roughnessMap, m.metalnessMap, m.aoMap]) {
+          if (tex) tex.anisotropy = anisotropy
+        }
+      }
+    })
+    const queue = () => this.pendingModels.push(model)
+    this.renderer.gl.compileAsync(model, this.compileCamera, this.scene).then(queue, queue)
+  }
+
+  /** Compiled models waiting to enter the scene; drained one per frame by update(). */
+  private readonly pendingModels: THREE.Object3D[] = []
+  private shadowsDirty = false
+
+  /**
+   * Spread streamed-model arrival over frames: upload one model's textures per frame, and redraw
+   * the static shadow map once, after the whole batch has landed, instead of once per model.
+   */
+  private drainStreamedModels(): void {
+    const model = this.pendingModels.shift()
+    if (model) {
+      model.traverse(child => {
+        const mesh = child as THREE.Mesh
+        if (!mesh.isMesh) return
+        for (const m of (Array.isArray(mesh.material) ? mesh.material : [mesh.material]) as THREE.MeshStandardMaterial[]) {
+          for (const tex of [m.map, m.normalMap, m.roughnessMap, m.metalnessMap, m.aoMap]) {
+            if (tex) this.renderer.gl.initTexture(tex)
+          }
+        }
+      })
+      this.scene.add(model)
+      this.freezeStatic(model)
+      if (model.getObjectByProperty('castShadow', true)) this.shadowsDirty = true
+      return
+    }
+    if (this.shadowsDirty) {
+      this.shadowsDirty = false
+      this.renderer.invalidateShadows()
+    }
+  }
+
+  /** Called once the procedural room is built. */
+  finalizeStatic(): void {
+    this.freezeStatic(this.scene)
+    this.renderer.invalidateShadows()
+  }
+
   private loadGltfAssets(): void {
     if (typeof window === 'undefined') return
     import('three/examples/jsm/loaders/GLTFLoader.js')
       .then(({ GLTFLoader }) => {
         const loader = new GLTFLoader()
+
+        /** Clone one scanned prop into several spots (shared geometry + textures, one download). */
+        const place = (
+          id: string,
+          spots: Array<{ pos: THREE.Vector3; rotY?: number; scale?: number }>,
+          castShadow = true,
+        ) =>
+          loader.load(`/models/${id}/${id}_1k.gltf`, gltf => {
+            for (const spot of spots) {
+              const clone = gltf.scene.clone(true)
+              clone.position.copy(spot.pos)
+              clone.rotation.y = spot.rotY ?? 0
+              clone.scale.setScalar(spot.scale ?? 1)
+              clone.traverse(child => {
+                if (!(child as THREE.Mesh).isMesh) return
+                child.castShadow = castShadow
+                child.receiveShadow = true
+              })
+              this.addStreamedModel(clone)
+            }
+          })
+
+        // Bookshelf bank (x = 6.85, facing the room toward -X)
+        const sx = 6.85
+        const sz = -0.25
+        // Leather-bound encyclopedia sets replace the primitive book blocks
+        place('book_encyclopedia_set_01', [
+          { pos: v3(sx, 0.392, sz - 0.72), rotY: -Math.PI / 2, scale: 0.95 },
+          { pos: v3(sx, 0.96, sz + 0.5), rotY: -Math.PI / 2 },
+        ], false)
+        // Glazed ceramic pigment pots replace the primitive jars
+        place('ceramic_vase_02', [
+          { pos: v3(sx, 0.108, sz - 0.85), rotY: 0.4, scale: 0.55 },
+          { pos: v3(sx, 0.108, sz + 0.5), rotY: 1.7, scale: 0.55 },
+          { pos: v3(sx, 1.277, sz + 0.55), rotY: 2.6, scale: 0.5 },
+        ], false)
+        place('ceramic_vase_03', [
+          { pos: v3(sx, 0.108, sz - 0.55), rotY: 1.1, scale: 0.45 },
+          { pos: v3(sx, 0.108, sz + 0.75), rotY: 0.2, scale: 0.42 },
+          { pos: v3(sx, 0.392, sz + 0.55), rotY: 2.2, scale: 0.5 },
+        ], false)
+        // Bronze horse study replaces the primitive drawing mannequin
+        place('horse_statue_01', [{ pos: v3(sx, 1.277, sz - 0.55), rotY: -Math.PI / 2 - 0.35, scale: 1.1 }], false)
+        // Brass vessel holding the brushes on the mixing bench
+        place('brass_vase_03', [{ pos: v3(1.4, 0.98, 3.2), scale: 1.6 }])
+        // Antique ceramic vases on two window sills
+        place('antique_ceramic_vase_01', [
+          { pos: v3(-8.72, 0.82, 4.35), rotY: 0.6, scale: 0.9 },
+          { pos: v3(8.72, 0.82, -4.35), rotY: 2.1, scale: 0.9 },
+        ])
 
         // 1. Classical Roman Marble Bust Sculpture
         loader.load('/models/marble_bust_01/marble_bust_01_1k.gltf', gltf => {
@@ -2375,7 +2348,7 @@ export class StudioWorld {
               }
             }
           })
-          this.scene.add(model)
+          this.addStreamedModel(model)
         })
 
         // 2. Real Botanical Potted Plants (Tall Ficus Tree)
@@ -2408,7 +2381,7 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
@@ -2435,14 +2408,14 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
         // 4. Accent Greenery (Tabletop / Shelf Succulents)
         loader.load('/models/potted_plant_04/potted_plant_04_1k.gltf', gltf => {
           const accentLocations = [
-            { pos: v3(6.85, 1.88, 0.4), scale: 1.2 },
+            { pos: v3(6.85, 2.063, 0.4), scale: 1.2 },
             { pos: v3(0.9, 0.88, -4.9), scale: 0.95 },
           ]
           for (const loc of accentLocations) {
@@ -2460,7 +2433,7 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
@@ -2488,7 +2461,7 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
@@ -2535,7 +2508,7 @@ export class StudioWorld {
               clone.add(label)
             }
 
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
@@ -2557,7 +2530,7 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(shelf)
+            this.addStreamedModel(shelf)
           }
         })
 
@@ -2583,27 +2556,33 @@ export class StudioWorld {
                 }
               }
             })
-            this.scene.add(clone)
+            this.addStreamedModel(clone)
           }
         })
 
         // 9. Studio Wooden Stool
         loader.load('/models/wooden_stool_01/wooden_stool_01_1k.gltf', gltf => {
-          const stool = gltf.scene
-          stool.position.set(-3.25, 0, 1.95)
-          stool.scale.setScalar(1.05)
-          stool.traverse(child => {
-            if ((child as THREE.Mesh).isMesh) {
-              child.castShadow = true
-              child.receiveShadow = true
-              const m = (child as THREE.Mesh).material as THREE.MeshStandardMaterial
-              if (m && m.map) {
-                m.map.colorSpace = THREE.SRGBColorSpace
-                m.map.anisotropy = 4
+          for (const loc of [
+            { pos: v3(-3.25, 0, 1.95), rotY: 0.3 },
+            { pos: v3(-1.9, 0, -0.45), rotY: -0.5 },
+          ]) {
+            const stool = gltf.scene.clone(true)
+            stool.position.copy(loc.pos)
+            stool.rotation.y = loc.rotY
+            stool.scale.setScalar(1.05)
+            stool.traverse(child => {
+              if ((child as THREE.Mesh).isMesh) {
+                child.castShadow = true
+                child.receiveShadow = true
+                const m = (child as THREE.Mesh).material as THREE.MeshStandardMaterial
+                if (m && m.map) {
+                  m.map.colorSpace = THREE.SRGBColorSpace
+                  m.map.anisotropy = 4
+                }
               }
-            }
-          })
-          this.scene.add(stool)
+            })
+            this.addStreamedModel(stool)
+          }
         })
       })
       .catch(err => console.warn('GLTFLoader error:', err))

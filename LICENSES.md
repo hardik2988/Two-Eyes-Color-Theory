@@ -11,6 +11,11 @@ All 3D models, textures, and HDR environment maps in this project are licensed u
 - **wooden_stool_01**: Studio wooden stool by Poly Haven. CC0.
 - **wooden_bookshelf_worn**: Architectural wooden bookshelf by Poly Haven. CC0.
 - **painted_wooden_bench**: Studio wooden bench by Poly Haven. CC0.
+- **book_encyclopedia_set_01**: Leather-bound encyclopedia set by Poly Haven. CC0.
+- **ceramic_vase_02**, **ceramic_vase_03**: Glazed ceramic vessels (pigment pots) by Poly Haven. CC0.
+- **brass_vase_03**: Brass vase (brush holder) by Poly Haven. CC0.
+- **antique_ceramic_vase_01**: Antique ceramic vase by Poly Haven. CC0.
+- **horse_statue_01**: Horse statue study by Poly Haven. CC0.
 
 ## Textures & Materials (Poly Haven - CC0)
 - **oak_wood_planks**: PBR French White Oak plank textures (Diffuse, Normal OpenGL, Roughness). CC0.

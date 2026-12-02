@@ -156,6 +156,9 @@ async function boot(): Promise<void> {
     await registerGameTuning(tuning)
   }
   const g = game
+  let hudClock = 0
+  let hudTarget: typeof g.focusedTarget = null
+  let hudNote = ''
 
   const loop = new GameLoop({
     step: dt => g.step(dt),
@@ -172,7 +175,17 @@ async function boot(): Promise<void> {
         const info = renderer.gl.info
         statsEl.innerText = `FPS: ${Math.round(1 / Math.max(0.001, frameSeconds))} | Calls: ${info.render.calls} | Tris: ${info.render.triangles}`
       }
-      if (g.mode === 'playing') ui.updateStudioHud(g.focusedTarget, g.note, g.helpVisible, g.perspective, g.timer.formatted, g.currentObjective)
+      // HUD text (objective distance, timer) is DOM work that can trigger layout: refresh it at
+      // ~12 Hz, but immediately whenever the focused target or note changes so prompts never lag.
+      if (g.mode === 'playing') {
+        hudClock += frameSeconds
+        if (hudClock >= 0.08 || g.focusedTarget !== hudTarget || g.note !== hudNote) {
+          hudClock = 0
+          hudTarget = g.focusedTarget
+          hudNote = g.note
+          ui.updateStudioHud(g.focusedTarget, g.note, g.helpVisible, g.perspective, g.timer.formatted, g.currentObjective)
+        }
+      }
     },
   })
   loop.start()

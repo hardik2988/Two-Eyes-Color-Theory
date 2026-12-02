@@ -28,19 +28,21 @@ export function simulateDeuteranopia(rgb: RGB): [number, number, number] {
 }
 
 /**
- * Unified Final Post-Processing Pass:
- * Performs architectural lens vignette, microscopic film grain to eliminate banding,
- * and Machado deuteranopia simulation in a single pass without redundant framebuffer copies.
+ * Unified final post-processing pass (replaces OutputPass + SMAA + a separate vision pass):
+ *  1. Machado deuteranopia simulation in *linear* HDR light (where the matrix is defined),
+ *  2. ACES filmic tone mapping,
+ *  3. sRGB transfer,
+ *  4. a gentle architectural lens vignette.
+ * One full-screen draw instead of three keeps fill-rate cost minimal.
  */
 export const DEUTERANOPIA_SHADER = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uStrength: { value: 0 },
     uVisionMatrix: { value: createDeuteranopiaMatrix() },
-    uVignetteDarkness: { value: 0.24 },
-    uVignetteOffset: { value: 1.25 },
-    uGrainAmount: { value: 0.007 },
-    uTime: { value: 0 },
+    uVignetteDarkness: { value: 0.22 },
+    uVignetteOffset: { value: 1.2 },
+    uExposure: { value: 0.8 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -55,8 +57,7 @@ export const DEUTERANOPIA_SHADER = {
     uniform mat3 uVisionMatrix;
     uniform float uVignetteDarkness;
     uniform float uVignetteOffset;
-    uniform float uGrainAmount;
-    uniform float uTime;
+    uniform float uExposure;
     varying vec2 vUv;
 
     float sanitizeChannel(float value) {
@@ -64,34 +65,53 @@ export const DEUTERANOPIA_SHADER = {
       return clamp(value, 0.0, 12.0);
     }
 
-    float rand(vec2 co) {
-      return fract(sin(dot(co.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    vec3 rrtOdtFit(vec3 v) {
+      vec3 a = v * (v + 0.0245786) - 0.000090537;
+      vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
+      return a / b;
+    }
+
+    vec3 acesFilmic(vec3 color) {
+      const mat3 inMat = mat3(
+        vec3(0.59719, 0.07600, 0.02840),
+        vec3(0.35458, 0.90834, 0.13383),
+        vec3(0.04823, 0.01566, 0.83777)
+      );
+      const mat3 outMat = mat3(
+        vec3(1.60475, -0.10208, -0.00327),
+        vec3(-0.53108, 1.10813, -0.07276),
+        vec3(-0.07367, -0.00605, 1.07602)
+      );
+      color *= uExposure / 0.6;
+      color = outMat * rrtOdtFit(inMat * color);
+      return clamp(color, 0.0, 1.0);
+    }
+
+    vec3 linearToSrgb(vec3 v) {
+      return mix(pow(v, vec3(0.41666)) * 1.055 - 0.055, v * 12.92, vec3(lessThanEqual(v, vec3(0.0031308))));
     }
 
     void main() {
       vec4 sampled = texture2D(tDiffuse, vUv);
 
-      // 1. Subtle Architectural Lens Vignette
-      vec2 coord = (vUv - 0.5);
-      float dist = length(coord);
-      float vignette = smoothstep(uVignetteOffset, uVignetteOffset - 0.55, dist);
-      vec3 color = mix(sampled.rgb * (1.0 - uVignetteDarkness), sampled.rgb, vignette);
-
-      // 2. Microscopic Analog Film Grain
-      float noise = (rand(vUv + fract(uTime)) - 0.5) * uGrainAmount;
-      color += noise;
-
-      // 3. Color-Vision Pass: Machado Deuteranopia Simulation (Jack vs John)
-      vec3 source = vec3(sanitizeChannel(color.r), sanitizeChannel(color.g), sanitizeChannel(color.b));
+      // 1. Colour-vision pass in linear light: Machado deuteranopia simulation (Jack vs John)
+      vec3 source = vec3(sanitizeChannel(sampled.r), sanitizeChannel(sampled.g), sanitizeChannel(sampled.b));
+      vec3 color = source;
       if (uStrength > 0.001) {
         vec3 transformed = uVisionMatrix * source;
         vec3 simulated = vec3(sanitizeChannel(transformed.r), sanitizeChannel(transformed.g), sanitizeChannel(transformed.b));
         color = mix(source, simulated, clamp(uStrength, 0.0, 1.0));
-      } else {
-        color = source;
       }
 
-      gl_FragColor = vec4(color, clamp(sanitizeChannel(sampled.a), 0.0, 1.0));
+      // 2. Filmic tone mapping + display encoding
+      color = linearToSrgb(acesFilmic(color));
+
+      // 3. Subtle architectural lens vignette
+      float dist = length(vUv - 0.5);
+      float vignette = smoothstep(uVignetteOffset, uVignetteOffset - 0.55, dist);
+      color = mix(color * (1.0 - uVignetteDarkness), color, vignette);
+
+      gl_FragColor = vec4(color, 1.0);
     }
   `,
 }
